@@ -14,6 +14,7 @@
 #include "decisions_oneway.h"
 #include "entity_helpers.h"
 #include "hub_event_fields.h"
+#include "log_frame.h"
 #include "log_helpers.h"
 #include "oneway_controller.h"
 #include "pairing_engine.h"
@@ -209,6 +210,8 @@ ManagementActions::ManagementActions(const uint8_t *node_id, const uint8_t *syst
       [this](const CoverOperationReport &report) { this->complete_queued_(report); });
 }
 
+ManagementActions::~ManagementActions() = default;
+
 DiagnosticProbesHub ManagementActions::make_probes_hub_() {
   DiagnosticProbesHub probes = this->hub_.probes;
   // The `read_object` probe's exchange runs through the hub's exchange path, so the action's own radio work must not
@@ -243,7 +246,7 @@ void ManagementActions::build_table_() {
       {MANAGEMENT_ACTION_SCAN_PAIRED_DEVICES,
        {},
        false,
-       [this](const ManagementArgs &) { return this->scan_paired_devices(); }},
+       [this](const ManagementArgs &) { return this->start_scan_paired_devices(); }},
       {MANAGEMENT_ACTION_ONEWAY_SET_POSITION,
        {"controller_id", "position"},
        false,
@@ -311,8 +314,9 @@ bool ManagementActions::probes_enabled() const { return this->hub_.probes.probes
 
 ManagementActionResult ManagementActions::run(const std::string &name, const ManagementArgs &args) {
   ManagementActionResult result = this->dispatch_(name, args);
-  // A queued action's result is final only when its operation has reported (complete_queued_()).
-  if (result.awaiting_ticket == 0)
+  // A queued action's result is final only when its operation has reported (complete_queued_()), and a deferred
+  // multi-tick action (scan_paired_devices) publishes from tick_scan() when it completes.
+  if (result.awaiting_ticket == 0 && !result.deferred)
     this->publish_result_(result);
   return result;
 }
@@ -336,7 +340,7 @@ ManagementActionResult ManagementActions::dispatch_(const std::string &name, con
   // One radio exchange at a time (ADR 0013): see run() for how an action can be started from inside one. Checked for
   // every action, so all of them answer the same way, also those that only queue. An action's own operation counts as
   // running here for its whole run, also inside call_hub_().
-  if (this->operation_running_ || this->hub_.radio_work_running()) {
+  if (this->operation_running_ || this->scan_active() || this->hub_.radio_work_running()) {
     ManagementActionResult result = make_management_result(name, device_id);
     result.message = RADIO_BUSY_MESSAGE;
     return result;
@@ -1062,6 +1066,225 @@ static size_t count_devices_using_key(DeviceRegistry &registry, const uint8_t *h
   return count;
 }
 
+/// @brief Populate the scan action's event message and line-by-line device-log report.
+static void fill_scan_result(ManagementActionResult &result, ScanState state, ScanKeys keys,
+                             ScanPowerClasses selection, DeviceRegistry &registry) {
+  result.success = true;
+  // Two renderings of one report. The event message goes to Home Assistant, whose recorder stores it, so it holds the
+  // short block of each device and must not carry a device key. The device log gets the full block of each device,
+  // with the key bannered, written line by line when the result is published: no string holds a report of up to
+  // SCAN_MAX_REPLIES blocks.
+  result.message = build_scan_report(state, registry, selection, keys, /*reveal_keys=*/false);
+  // With the hub key alone there is no key to reveal.
+  const bool reveal_keys = keys.size() > 1;
+  result.log_report = [state = std::move(state), keys = std::move(keys), selection, reveal_keys,
+                       registry = &registry](const LineSink &sink) {
+    emit_scan_report(state, *registry, selection, keys, reveal_keys, YamlDetail::FULL, sink);
+  };
+}
+
+struct ManagementActions::AsyncScanState {
+  enum class Phase : uint8_t {
+    TX_ATTEMPT,
+    LISTEN_WINDOW,
+    IDENTIFY_NEXT,
+    FINISH,
+  };
+
+  Phase phase{Phase::TX_ATTEMPT};
+  ScanKeys keys;
+  ScanPowerClasses selection{ScanPowerClasses::BOTH};
+  uint8_t total_attempts{0};
+  uint8_t attempt{0};
+  size_t slot{0};
+  size_t pass_idx{0};
+  uint8_t chan_idx{0};
+  bool key_logged{false};
+  uint8_t request_ctrl1{0};
+  uint32_t tx_freq_hz{0};
+  uint32_t tx_done_ms{0};
+  uint16_t window_ms{0};
+  uint32_t window_deadline_ms{0};
+  uint8_t before_count{0};
+  uint8_t heard_count{0};
+  ScanState state{};
+  std::unique_ptr<IdentityStep> identity_step;
+  uint8_t next_responder_idx{0};
+
+  static constexpr size_t PASS_COUNT = sizeof(ROLL_CALL_PASSES) / sizeof(ROLL_CALL_PASSES[0]);
+
+  /// Move `(slot, pass_idx, chan_idx)` to the next enabled roll-call attempt, or `slot == keys.size()` when done.
+  void skip_disabled_passes() {
+    while (this->slot < this->keys.size()) {
+      while (this->pass_idx < PASS_COUNT &&
+             !scan_power_classes_include(this->selection, ROLL_CALL_PASSES[this->pass_idx].power_save_mode)) {
+        this->pass_idx++;
+        this->chan_idx = 0;
+      }
+      if (this->pass_idx < PASS_COUNT)
+        return;
+      this->slot++;
+      this->pass_idx = 0;
+      this->chan_idx = 0;
+      this->key_logged = false;
+    }
+  }
+
+  void advance_attempt() {
+    this->chan_idx++;
+    if (this->chan_idx >= SCAN_CHANNEL_COUNT) {
+      this->chan_idx = 0;
+      this->pass_idx++;
+    }
+    this->skip_disabled_passes();
+  }
+};
+
+ManagementActionResult ManagementActions::start_scan_paired_devices() {
+  ManagementActionResult result = make_management_result(MANAGEMENT_ACTION_SCAN_PAIRED_DEVICES, "");
+
+  if (!*initialized_) {
+    result.message = "hub is not initialized";
+    return result;
+  }
+
+  auto scan = std::make_unique<AsyncScanState>();
+  scan->selection = tuning_->scan_power_classes;
+  scan->keys = collect_scan_keys(system_key_, registry_);
+  scan->total_attempts =
+      static_cast<uint8_t>(count_enabled_passes(scan->selection) * SCAN_CHANNEL_COUNT * scan->keys.size());
+  scan->skip_disabled_passes();
+  if (scan->slot >= scan->keys.size()) {
+    scan->state.identities.assign(scan->state.count, DeviceIdentity{});
+    scan->phase = AsyncScanState::Phase::IDENTIFY_NEXT;
+  }
+  this->async_scan_ = std::move(scan);
+
+  result.success = true;
+  result.deferred = true;
+  result.message = "scan started; result follows";
+  return result;
+}
+
+void ManagementActions::finish_scan_() {
+  std::unique_ptr<AsyncScanState> scan = std::move(this->async_scan_);
+  ManagementActionResult result = make_management_result(MANAGEMENT_ACTION_SCAN_PAIRED_DEVICES, "");
+  fill_scan_result(result, std::move(scan->state), std::move(scan->keys), scan->selection, registry_);
+  // async_scan_ is already null here, so an on_action_result listener can safely start another action.
+  this->publish_result_(result);
+}
+
+void ManagementActions::tick_scan() {
+  if (this->async_scan_ == nullptr)
+    return;
+
+  AsyncScanState &s = *this->async_scan_;
+  switch (s.phase) {
+    case AsyncScanState::Phase::TX_ATTEMPT: {
+      s.skip_disabled_passes();
+      if (s.slot >= s.keys.size()) {
+        s.state.identities.assign(s.state.count, DeviceIdentity{});
+        s.phase = AsyncScanState::Phase::IDENTIFY_NEXT;
+        return;
+      }
+      if (!s.key_logged) {
+        const size_t using_key = count_devices_using_key(registry_, system_key_, s.keys[s.slot].data());
+        ESP_LOGI(detail::TAG, "Roll-call with key check value %s (%u registered device%s)",
+                 detail::format_key_check_value(s.keys[s.slot].data()).c_str(), static_cast<unsigned>(using_key),
+                 using_key == 1 ? "" : "s");
+        s.key_logged = true;
+      }
+
+      const RollCallPass &pass = ROLL_CALL_PASSES[s.pass_idx];
+      s.attempt++;
+      s.tx_freq_hz = SCAN_CHANNELS[s.chan_idx];
+      s.window_ms = tuning_->pairing_discovery_wait_ms;
+      s.before_count = s.state.count;
+      s.heard_count = 0;
+
+      bool tx_ok = false;
+      RollCallAttemptResult tx_result;
+      {
+        FrameLogHoldScope quiet_window;
+        tx_result = start_roll_call_attempt(engine_, node_id_, s.keys[s.slot].data(), pass, s.tx_freq_hz,
+                                            s.request_ctrl1, s.tx_done_ms, tx_ok);
+      }
+      if (tx_result == RollCallAttemptResult::BUILD_FAILED) {
+        ManagementActionResult result = make_management_result(MANAGEMENT_ACTION_SCAN_PAIRED_DEVICES, "");
+        result.message = "failed to build roll-call request";
+        this->async_scan_.reset();
+        this->publish_result_(result);
+        return;
+      }
+      if (!tx_ok) {
+        log_roll_call_attempt_summary(engine_, pass, s.attempt, s.total_attempts, s.request_ctrl1, s.tx_freq_hz,
+                                      s.window_ms, 0, 0);
+        s.advance_attempt();
+        if (s.slot >= s.keys.size()) {
+          s.state.identities.assign(s.state.count, DeviceIdentity{});
+          s.phase = AsyncScanState::Phase::IDENTIFY_NEXT;
+        }
+        return;
+      }
+      s.window_deadline_ms = s.tx_done_ms + s.window_ms;
+      s.phase = AsyncScanState::Phase::LISTEN_WINDOW;
+      return;
+    }
+
+    case AsyncScanState::Phase::LISTEN_WINDOW: {
+      const RollCallPass &pass = ROLL_CALL_PASSES[s.pass_idx];
+      const int32_t remaining = static_cast<int32_t>(s.window_deadline_ms - millis());
+      if (remaining > 0) {
+        const uint32_t slice_ms = std::min(static_cast<uint32_t>(remaining), SCAN_LISTEN_SLICE_MS);
+        FrameLogHoldScope quiet_window;
+        const uint8_t heard = collect_roll_call_slice(engine_, pass, s.attempt, s.tx_freq_hz,
+                                                      static_cast<uint8_t>(s.slot), s.tx_done_ms, slice_ms, s.state);
+        s.heard_count = static_cast<uint8_t>(std::min<uint16_t>(UINT8_MAX, s.heard_count + heard));
+      }
+      if (static_cast<int32_t>(s.window_deadline_ms - millis()) <= 0) {
+        engine_.finish_broadcast_collect();
+        log_roll_call_attempt_summary(engine_, pass, s.attempt, s.total_attempts, s.request_ctrl1, s.tx_freq_hz,
+                                      s.window_ms, s.heard_count, static_cast<uint8_t>(s.state.count - s.before_count));
+        s.advance_attempt();
+        if (s.slot >= s.keys.size()) {
+          s.state.identities.assign(s.state.count, DeviceIdentity{});
+          s.phase = AsyncScanState::Phase::IDENTIFY_NEXT;
+        } else {
+          s.phase = AsyncScanState::Phase::TX_ATTEMPT;
+        }
+      }
+      return;
+    }
+
+    case AsyncScanState::Phase::IDENTIFY_NEXT: {
+      if (!s.identity_step) {
+        s.identity_step = std::make_unique<IdentityStep>(engine_, node_id_, decisions::IDENTITY_SCAN_BUDGET_MS);
+      }
+      while (s.next_responder_idx < s.state.count) {
+        const uint8_t i = s.next_responder_idx++;
+        const ScanResponder &responder = s.state.responders[i];
+        if (registry_.get_declared(node_id_to_string(responder.src)) != nullptr || !scan_responder_gets_block(responder))
+          continue;
+        s.state.identities[i] = s.identity_step->identify({.node_id = responder.src,
+                                                           .type = responder.type,
+                                                           .subtype = responder.subtype,
+                                                           .metadata_complete = responder.metadata_complete,
+                                                           .low_power = scan_responder_low_power(responder),
+                                                           .key = s.keys[responder.key_slot].data()});
+        if (s.next_responder_idx >= s.state.count)
+          s.phase = AsyncScanState::Phase::FINISH;
+        return;
+      }
+      this->finish_scan_();
+      return;
+    }
+
+    case AsyncScanState::Phase::FINISH:
+      this->finish_scan_();
+      return;
+  }
+}
+
 ManagementActionResult ManagementActions::scan_paired_devices() {
   ManagementActionResult result = make_management_result(MANAGEMENT_ACTION_SCAN_PAIRED_DEVICES, "");
 
@@ -1097,17 +1320,7 @@ ManagementActionResult ManagementActions::scan_paired_devices() {
   IdentityStep identity_step(engine_, node_id_, decisions::IDENTITY_SCAN_BUDGET_MS);
   identify_unknown_responders(state, registry_, identity_step, [&keys](uint8_t slot) { return keys[slot].data(); });
 
-  result.success = true;
-  // Two renderings of one report. The event message goes to Home Assistant, whose recorder stores it, so it holds the
-  // short block of each device and must not carry a device key. The device log gets the full block of each device,
-  // with the key bannered, written line by line when the result is published: no string holds a report of up to
-  // SCAN_MAX_REPLIES blocks.
-  result.message = build_scan_report(state, registry_, selection, keys, /*reveal_keys=*/false);
-  // With the hub key alone there is no key to reveal.
-  const bool reveal_keys = keys.size() > 1;
-  result.log_report = [state, keys, selection, reveal_keys, registry = &registry_](const LineSink &sink) {
-    emit_scan_report(state, *registry, selection, keys, reveal_keys, YamlDetail::FULL, sink);
-  };
+  fill_scan_result(result, std::move(state), std::move(keys), selection, registry_);
   return result;
 }
 

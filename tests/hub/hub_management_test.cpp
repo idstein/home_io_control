@@ -2187,12 +2187,20 @@ TEST(HubManagement, ScanPairedDevicesZeroArgDispatchExecutes) {
   request.key = response.key;
   request.args.init(0);
 
+  esphome::test_clock::ManualClock clock;
   EXPECT_TRUE(api_server.user_services_[4]->execute_service(request))
       << "a zero-arg request must dispatch since request.args.size() == arg_names_.size() == 0";
-  EXPECT_EQ(api_server.events_.size(), 1u) << "dispatch should have run and published a result event";
+  EXPECT_TRUE(component.management_actions_.scan_active());
+  EXPECT_EQ(api_server.events_.size(), 0u) << "scan runs across loop() ticks and publishes when finished";
+  int guard = 0;
+  while (component.management_actions_.scan_active() && guard++ < 500)
+    component.loop();
+  EXPECT_FALSE(component.management_actions_.scan_active());
+  EXPECT_EQ(api_server.events_.size(), 1u) << "completing the scan should publish one result event";
 }
 
 TEST(HubManagement, ApiScanPairedDevicesPublishesManagementResultEvent) {
+  esphome::test_clock::ManualClock clock;
   esphome::api::APIServer api_server;
   esphome::api::ScopedGlobalApiServer scoped_api_server(api_server);
   api_server.reset();
@@ -2200,8 +2208,22 @@ TEST(HubManagement, ApiScanPairedDevicesPublishesManagementResultEvent) {
   TestableManagementComponent component;
   MockRadio radio;
   setup_component(component, radio);
+  // Larger than SCAN_LISTEN_SLICE_MS (150 ms) so each attempt spans multiple RX listen slices.
+  component.tuning_.pairing_discovery_wait_ms = 400;
 
-  component.management_actions_.run("scan_paired_devices", {});
+  const auto start_result = component.management_actions_.run("scan_paired_devices", {});
+  EXPECT_TRUE(start_result.success);
+  EXPECT_TRUE(start_result.deferred);
+  EXPECT_TRUE(component.management_actions_.scan_active());
+  EXPECT_EQ(api_server.events_.size(), 0u);
+
+  int ticks = 0;
+  while (component.management_actions_.scan_active() && ticks < 500) {
+    component.loop();
+    ticks++;
+  }
+  EXPECT_FALSE(component.management_actions_.scan_active());
+  EXPECT_GE(ticks, 24) << "6 attempts x (1 TX + 3 RX slices at 400/150 ms) must span at least 24 loop() ticks";
 
   ASSERT_EQ(api_server.events_.size(), 1u);
   const auto &event = api_server.events_.front();
@@ -2211,6 +2233,71 @@ TEST(HubManagement, ApiScanPairedDevicesPublishesManagementResultEvent) {
   EXPECT_EQ(event.data.at("success"), "true");
   EXPECT_EQ(event.data.at("verified"), "false");
   EXPECT_FALSE(event.data.at("message").empty());
+}
+
+TEST(HubManagement, ApiScanPairedDevicesRefusesConcurrentActionWhileActive) {
+  esphome::test_clock::ManualClock clock;
+  esphome::api::APIServer api_server;
+  esphome::api::ScopedGlobalApiServer scoped_api_server(api_server);
+  api_server.reset();
+
+  TestableManagementComponent component;
+  MockRadio radio;
+  setup_component(component, radio);
+
+  const auto started = component.management_actions_.run("scan_paired_devices", {});
+  ASSERT_TRUE(started.deferred);
+  EXPECT_TRUE(component.radio_work_running());
+
+  const auto busy = component.management_actions_.run("scan_paired_devices", {});
+  EXPECT_FALSE(busy.success);
+  EXPECT_FALSE(busy.deferred);
+  EXPECT_EQ(busy.message, ManagementActions::RADIO_BUSY_MESSAGE);
+
+  ASSERT_EQ(api_server.events_.size(), 1u);
+  EXPECT_EQ(api_server.events_.front().data.at("success"), "false");
+
+  int guard = 0;
+  while (component.management_actions_.scan_active() && guard++ < 500)
+    component.loop();
+  EXPECT_FALSE(component.management_actions_.scan_active());
+  EXPECT_FALSE(component.radio_work_running());
+  ASSERT_EQ(api_server.events_.size(), 2u);
+  EXPECT_EQ(api_server.events_.back().data.at("success"), "true");
+}
+
+TEST(HubManagement, ApiScanPairedDevicesCollectsRepliesAcrossTicks) {
+  esphome::test_clock::ManualClock clock;
+  esphome::api::APIServer api_server;
+  esphome::api::ScopedGlobalApiServer scoped_api_server(api_server);
+  api_server.reset();
+
+  TestableManagementComponent component;
+  MockRadio radio;
+  setup_component(component, radio);
+  component.tuning_.pairing_discovery_wait_ms = 400;
+
+  const uint8_t payload[] = {0x04, 0x00, 0x30, 0xE1, 0xF2, 0x02, 0xCC, 0xFC, 0x03};
+  const uint8_t dev_a[3] = {0x11, 0x22, 0x33};
+  const uint8_t dev_b[3] = {0x44, 0x55, 0x66};
+  radio.queue_rx(frame_to_packet(build_spe_response(dev_a, component.node_id_, payload, sizeof(payload))));
+  radio.queue_rx(frame_to_packet(build_spe_response(dev_b, component.node_id_, payload, sizeof(payload))));
+
+  const auto started = component.management_actions_.run("scan_paired_devices", {});
+  ASSERT_TRUE(started.deferred);
+
+  int ticks = 0;
+  while (component.management_actions_.scan_active() && ticks < 500) {
+    component.loop();
+    ticks++;
+  }
+  EXPECT_FALSE(component.management_actions_.scan_active());
+  EXPECT_GE(ticks, 24);
+  ASSERT_EQ(api_server.events_.size(), 1u);
+  const auto &msg = api_server.events_.front().data.at("message");
+  EXPECT_NE(msg.find("2 devices detected"), std::string::npos);
+  EXPECT_NE(msg.find("112233"), std::string::npos);
+  EXPECT_NE(msg.find("445566"), std::string::npos);
 }
 
 TEST(HubManagement, ApiScanPairedDevicesFailurePublishesEventWithEmptyDeviceId) {

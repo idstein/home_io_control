@@ -291,6 +291,35 @@ class ExchangeEngine {
                                       const BroadcastReplyHandler &on_reply,
                                       ListenPolicy policy = ListenPolicy::ROTATE_SKIPPING_REQUEST);
 
+  /// @brief Transmit one broadcast request and record the transmit-complete timestamp for sliced collection.
+  ///
+  /// The first step of the multi-tick counterpart to collect_broadcast_responses() (used by
+  /// ManagementActions::tick_scan() so the main loop yields between RX slices). Callers hold their own
+  /// FrameLogHoldScope around the transmit or each slice instead of keeping the log held across loop() ticks.
+  /// @param request    Frame to transmit once.
+  /// @param freq       RF channel frequency (Hz) for the transmit.
+  /// @param tx_done_ms Out: `millis()` when the transmit completed (unchanged on failure).
+  /// @return true if the radio accepted the packet; false otherwise (debug state recorded).
+  bool start_broadcast_collect(const IoFrame &request, uint32_t freq, uint32_t &tx_done_ms);
+
+  /// @brief Listen for matching broadcast replies for one bounded slice.
+  ///
+  /// Reuses rotating_broadcast_listen_spec() with `hop_after_ignored_frame = false`, matching
+  /// collect_broadcast_responses(), and reports reply latencies relative to `tx_done_ms`.
+  /// @param freq         RF channel frequency (Hz) the request was transmitted on.
+  /// @param expected_cmd Command byte a reply must carry to be considered.
+  /// @param tx_done_ms   Timestamp returned by start_broadcast_collect().
+  /// @param slice_ms     Duration of this listen slice, in milliseconds.
+  /// @param on_reply     Invoked once per matching reply.
+  /// @param policy       Which channels to listen on.
+  /// @return Number of matching replies handed to `on_reply` during this slice.
+  uint8_t collect_broadcast_slice(uint32_t freq, uint8_t expected_cmd, uint32_t tx_done_ms, uint32_t slice_ms,
+                                  const BroadcastReplyHandler &on_reply,
+                                  ListenPolicy policy = ListenPolicy::ROTATE_SKIPPING_REQUEST);
+
+  /// @brief Record completion of a sliced broadcast collection window.
+  void finish_broadcast_collect();
+
   /// @brief The one listen primitive every radio wait loop in this project is built on.
   ///
   /// Listens for up to `spec.window_ms`, applying `spec.policy` (hold the current channel, rotate

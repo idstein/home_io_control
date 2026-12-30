@@ -900,6 +900,10 @@ void IOHomeControlComponent::loop() {
   }
   if (this->radio_test_mode_)
     return;
+  if (this->management_actions_.scan_active()) {
+    this->management_actions_.tick_scan();
+    return;
+  }
 
   // 1W frames an exchange heard and ignored are handled first: they are older than anything the
   // idle receiver can hold, and the burst window they open gates the operation dispatched below.

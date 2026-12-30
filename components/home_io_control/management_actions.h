@@ -32,6 +32,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -172,6 +173,7 @@ class ManagementActions {
   /// Non-copyable — stores references and pointers into hub member addresses.
   ManagementActions(const ManagementActions &) = delete;
   ManagementActions &operator=(const ManagementActions &) = delete;
+  ~ManagementActions();
 
   /// The action table, in registration order. A row's `call` runs its operation without publishing; use run() to
   /// start an action. The probe rows are listed always; their operation refuses without probes enabled, and a link
@@ -182,11 +184,24 @@ class ManagementActions {
   /// need.
   [[nodiscard]] bool probes_enabled() const;
 
+  /// @brief Whether a multi-tick `scan_paired_devices` run is currently active.
+  [[nodiscard]] bool scan_active() const { return this->async_scan_ != nullptr; }
+
+  /// @brief Advance an active multi-tick `scan_paired_devices` run by one bounded step.
+  ///
+  /// Called from IOHomeControlComponent::loop() while scan_active() is true. Executes at most one unit of work per
+  /// tick: one roll-call transmit, one bounded RX listen slice (SCAN_LISTEN_SLICE_MS), one IdentityStep::identify()
+  /// call, or finalizing and publishing the report. Does nothing when no scan is active.
+  void tick_scan();
+
   /// @brief Whether an operation started by run() is running and talks to the radio itself.
   /// @details False between operations and while an operation is inside a call into the hub's own exchange path
-  ///          (call_hub_()), which marks the hub busy for each exchange it runs. The hub counts it in
+  ///          (call_hub_()), which marks the hub busy for each exchange it runs. True throughout a multi-tick scan
+  ///          started by start_scan_paired_devices() (scan_active()). The hub counts it in
   ///          IOHomeControlComponent::radio_work_running().
-  [[nodiscard]] bool operation_owns_radio() const { return this->operation_running_ && !this->in_hub_call_; }
+  [[nodiscard]] bool operation_owns_radio() const {
+    return (this->operation_running_ && !this->in_hub_call_) || this->scan_active();
+  }
 
   /// @brief Start an action by name: the one way in for every caller.
   ///
@@ -476,9 +491,19 @@ class ManagementActions {
   /// window won. Getting both would require restructuring this action to run across multiple
   /// scheduled `loop()` ticks so no single blocking unit approaches 2550 ms — not done here.
   ///
-  /// Started through run(), which refuses it while the hub is inside another radio exchange (RADIO_BUSY_MESSAGE).
+  /// Started through run(), which routes to start_scan_paired_devices() so firmware runs the scan across loop()
+  /// ticks. This synchronous form remains for direct callers and unit tests.
   /// @return Structured result whose `message` is the full report.
   ManagementActionResult scan_paired_devices();
+
+  /// @brief Start a non-blocking, multi-tick `scan_paired_devices` run on loop().
+  ///
+  /// Performs the same sweeps and identity step as scan_paired_devices(), yielding back to ESPHome's loop() between
+  /// each transmit, each bounded RX listen slice (SCAN_LISTEN_SLICE_MS), and each IdentityStep::identify() call.
+  /// Returns immediately with `deferred = true` when initialized; the final report is published from tick_scan()
+  /// once the scan finishes (or aborts). Returns an immediate failure when the hub is not initialized.
+  /// @return Deferred-start result when started, or immediate failure result.
+  ManagementActionResult start_scan_paired_devices();
 
   /// @brief Send a single diagnostic probe frame to a paired device; delegates to
   /// DiagnosticProbes::probe_device(), which documents the probe names, the gating and the result.
@@ -648,6 +673,12 @@ class ManagementActions {
     this->in_hub_call_ = was_in_call;
     return result;
   }
+
+  /// Complete the active multi-tick scan, clear `async_scan_`, and publish the final result.
+  void finish_scan_();
+
+  struct AsyncScanState;
+  std::unique_ptr<AsyncScanState> async_scan_;  ///< Non-null only while a multi-tick scan_paired_devices run is active.
 
   bool in_hub_call_{false};        ///< An operation is inside call_hub_().
   bool operation_running_{false};  ///< An operation started by run() has not returned yet (it may be mid-exchange).

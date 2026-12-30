@@ -1187,19 +1187,19 @@ decisions::ExchangeFinalResponseDisposition ExchangeEngine::wait_for_final_respo
 // Broadcast roll-call
 // ============================================================================
 
-uint8_t ExchangeEngine::collect_broadcast_responses(const IoFrame &request, uint32_t freq, uint8_t expected_cmd,
-                                                    uint32_t window_ms, const BroadcastReplyHandler &on_reply,
-                                                    ListenPolicy policy) {
+bool ExchangeEngine::start_broadcast_collect(const IoFrame &request, uint32_t freq, uint32_t &tx_done_ms) {
   this->reset_debug(request.cmd);
-
-  // Quiet window of the replies (ADR 0111): held from before the broadcast goes out to the end of the window.
-  FrameLogHoldScope quiet_window;
   if (!this->transmit_frame(request, freq, this->request_preamble_for(request))) {
     this->record_debug("broadcast_tx_failed", 1, false);
-    return 0;
+    return false;
   }
-  const uint32_t tx_done_ms = millis();
+  tx_done_ms = millis();
+  return true;
+}
 
+uint8_t ExchangeEngine::collect_broadcast_slice(uint32_t freq, uint8_t expected_cmd, uint32_t tx_done_ms,
+                                                uint32_t slice_ms, const BroadcastReplyHandler &on_reply,
+                                                ListenPolicy policy) {
   RadioDriver *radio = *this->radio_ptr_;
   uint8_t count = 0;
 
@@ -1210,7 +1210,7 @@ uint8_t ExchangeEngine::collect_broadcast_responses(const IoFrame &request, uint
   // A reception proves this channel carries responders and replies arrive spread across the whole
   // window, so staying on it costs nothing; hopping away would only shrink the time spent where
   // responders already are.
-  const ListenSpec spec = rotating_broadcast_listen_spec(window_ms, policy, freq, /*hop_after_ignored_frame=*/false);
+  const ListenSpec spec = rotating_broadcast_listen_spec(slice_ms, policy, freq, /*hop_after_ignored_frame=*/false);
 
   RadioRxPacket packet{};
   IoFrame frame{};
@@ -1230,8 +1230,23 @@ uint8_t ExchangeEngine::collect_broadcast_responses(const IoFrame &request, uint
     return ReplyDisposition::IGNORE;
   });
 
+  return count;
+}
+
+void ExchangeEngine::finish_broadcast_collect() { this->record_debug("broadcast_collect_done", 1, false); }
+
+uint8_t ExchangeEngine::collect_broadcast_responses(const IoFrame &request, uint32_t freq, uint8_t expected_cmd,
+                                                    uint32_t window_ms, const BroadcastReplyHandler &on_reply,
+                                                    ListenPolicy policy) {
+  // Quiet window of the replies (ADR 0111): held from before the broadcast goes out to the end of the window.
+  FrameLogHoldScope quiet_window;
+  uint32_t tx_done_ms = 0;
+  if (!this->start_broadcast_collect(request, freq, tx_done_ms))
+    return 0;
+
+  const uint8_t count = this->collect_broadcast_slice(freq, expected_cmd, tx_done_ms, window_ms, on_reply, policy);
   quiet_window.release();
-  this->record_debug("broadcast_collect_done", 1, false);
+  this->finish_broadcast_collect();
   return count;
 }
 

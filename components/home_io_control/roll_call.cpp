@@ -4,6 +4,7 @@
 
 #include "roll_call.h"
 
+#include "log_frame.h"
 #include "log_helpers.h"
 #include "device_yaml_snippet.h"
 #include "proto_constants.h"
@@ -107,36 +108,70 @@ RollCallAttemptResult run_roll_call_attempt(ExchangeEngine &engine, const uint8_
                                             uint8_t key_slot, const TuningConfig &tuning, const RollCallPass &pass,
                                             uint32_t tx_freq_hz, uint8_t attempt, uint8_t total_attempts,
                                             ScanState &state) {
-  IoFrame request;
-  const bool low_power = pass.power_save_mode == POWER_SAVE_LOW_POWER;
-  if (!create_discovery_request(request, node_id, CMD_DISCOVER_SPE_REQ, BROADCAST_DISCOVER, low_power, pass.ack_capable,
-                                /*payload_enabled=*/false, /*payload=*/0, key)) {
+  const uint8_t before = state.count;
+  uint8_t ctrl1 = 0;
+  uint32_t tx_done_ms = 0;
+  bool tx_ok = false;
+  FrameLogHoldScope quiet_window;
+  if (start_roll_call_attempt(engine, node_id, key, pass, tx_freq_hz, ctrl1, tx_done_ms, tx_ok) ==
+      RollCallAttemptResult::BUILD_FAILED) {
     return RollCallAttemptResult::BUILD_FAILED;
   }
 
-  const uint8_t before = state.count;
-  RollCallAttemptContext ctx{&pass, attempt, tx_freq_hz, key_slot, engine.band()};
-  const uint8_t heard = engine.collect_broadcast_responses(
-      request, tx_freq_hz, CMD_DISCOVER_SPE_RESP, tuning.pairing_discovery_wait_ms,
-      [&state, &ctx](const IoFrame &frame, const ExchangeEngine::BroadcastReplyInfo &info) {
-        record_roll_call_reply(state, ctx, frame, info);
-      },
-      pass.listen_policy);
+  uint8_t heard = 0;
+  if (tx_ok) {
+    heard = collect_roll_call_slice(engine, pass, attempt, tx_freq_hz, key_slot, tx_done_ms,
+                                    tuning.pairing_discovery_wait_ms, state);
+    quiet_window.release();
+    engine.finish_broadcast_collect();
+  }
 
-  // Diagnostic only (not part of the user-facing report). Reporting heard and new separately is
-  // what makes it useful: "heard 3, 0 new" means devices are answering every attempt (so the
-  // extra channels are redundant here). ctrl1 is read back from the built frame rather than
-  // re-derived from the pass, so this line can never disagree with what was actually transmitted.
   const uint8_t new_count = state.count - before;
-  ESP_LOGD(detail::TAG,
-           "Roll-call attempt %u/%u (pass=%s, ctrl1=0x%02X, tx %" PRIu32 " Hz, %u ms window): %u repl%s heard, %u new",
-           attempt, total_attempts, power_save_mode_name(pass.power_save_mode), request.ctrl1,
-           engine.band().air_hz_of(tx_freq_hz), tuning.pairing_discovery_wait_ms, heard, heard == 1 ? "y" : "ies",
-           new_count);
+  log_roll_call_attempt_summary(engine, pass, attempt, total_attempts, ctrl1, tx_freq_hz,
+                                tuning.pairing_discovery_wait_ms, heard, new_count);
   return RollCallAttemptResult::OK;
 }
 
 }  // namespace
+
+RollCallAttemptResult start_roll_call_attempt(ExchangeEngine &engine, const uint8_t *node_id, const uint8_t *key,
+                                              const RollCallPass &pass, uint32_t tx_freq_hz, uint8_t &ctrl1_out,
+                                              uint32_t &tx_done_ms, bool &tx_ok_out) {
+  IoFrame request;
+  const bool low_power = pass.power_save_mode == POWER_SAVE_LOW_POWER;
+  if (!create_discovery_request(request, node_id, CMD_DISCOVER_SPE_REQ, BROADCAST_DISCOVER, low_power, pass.ack_capable,
+                                /*payload_enabled=*/false, /*payload=*/0, key)) {
+    tx_ok_out = false;
+    return RollCallAttemptResult::BUILD_FAILED;
+  }
+  ctrl1_out = request.ctrl1;
+  tx_ok_out = engine.start_broadcast_collect(request, tx_freq_hz, tx_done_ms);
+  return RollCallAttemptResult::OK;
+}
+
+uint8_t collect_roll_call_slice(ExchangeEngine &engine, const RollCallPass &pass, uint8_t attempt, uint32_t tx_freq_hz,
+                                uint8_t key_slot, uint32_t tx_done_ms, uint32_t slice_ms, ScanState &state) {
+  RollCallAttemptContext ctx{&pass, attempt, tx_freq_hz, key_slot, engine.band()};
+  return engine.collect_broadcast_slice(
+      tx_freq_hz, CMD_DISCOVER_SPE_RESP, tx_done_ms, slice_ms,
+      [&state, &ctx](const IoFrame &frame, const ExchangeEngine::BroadcastReplyInfo &info) {
+        record_roll_call_reply(state, ctx, frame, info);
+      },
+      pass.listen_policy);
+}
+
+void log_roll_call_attempt_summary(const ExchangeEngine &engine, const RollCallPass &pass, uint8_t attempt,
+                                   uint8_t total_attempts, uint8_t ctrl1, uint32_t tx_freq_hz, uint16_t window_ms,
+                                   uint8_t heard, uint8_t new_count) {
+  // Diagnostic only (not part of the user-facing report). Reporting heard and new separately is
+  // what makes it useful: "heard 3, 0 new" means devices are answering every attempt (so the
+  // extra channels are redundant here). ctrl1 is read back from the built frame rather than
+  // re-derived from the pass, so this line can never disagree with what was actually transmitted.
+  ESP_LOGD(detail::TAG,
+           "Roll-call attempt %u/%u (pass=%s, ctrl1=0x%02X, tx %" PRIu32 " Hz, %u ms window): %u repl%s heard, %u new",
+           attempt, total_attempts, power_save_mode_name(pass.power_save_mode), ctrl1,
+           engine.band().air_hz_of(tx_freq_hz), window_ms, heard, heard == 1 ? "y" : "ies", new_count);
+}
 
 RollCallAttemptResult run_roll_call_sweep(ExchangeEngine &engine, const uint8_t *node_id, const uint8_t *key,
                                           uint8_t key_slot, const TuningConfig &tuning, ScanState &state,

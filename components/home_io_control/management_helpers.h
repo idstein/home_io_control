@@ -63,6 +63,8 @@ struct ManagementActionResult {
   uint32_t awaiting_ticket{0};        ///< Non-zero for the result of an action that queued its work: the ticket of the
                                       ///< queued operation. The result is not final then and run() does not publish it;
                                       ///< the operation's report completes and publishes it (ADR 0155).
+  bool deferred{false};               ///< True when a multi-tick action started on the loop (scan_paired_devices) and
+                                      ///< will publish its final result when it finishes; run() does not publish yet.
   bool terminal_refusal{false};       ///< True when probe_device() failed for a reason that will
                                       ///< recur identically for every remaining index in a sweep
                                       ///< (diagnostic probes not enabled, device moving) — set only by

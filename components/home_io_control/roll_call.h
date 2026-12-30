@@ -74,6 +74,12 @@ struct ScanResponder {
 inline constexpr uint32_t SCAN_CHANNELS[] = {FREQ_CH2, FREQ_CH1, FREQ_CH3};
 inline constexpr uint8_t SCAN_CHANNEL_COUNT = sizeof(SCAN_CHANNELS) / sizeof(SCAN_CHANNELS[0]);
 
+/// @brief Maximum duration of one non-blocking roll-call listen slice inside loop().
+///
+/// Matches the cooperative slicing used by key extraction (KEY_EXTRACTION_SCAN_SLICE_MS): short enough that API,
+/// Wi-Fi, OTA and other ESPHome components keep running smoothly between slices while keeping inter-slice overhead low.
+inline constexpr uint32_t SCAN_LISTEN_SLICE_MS = 150;
+
 /// @brief One roll-call frame shape, and how to listen for its replies.
 ///
 /// `low_power` for the frame builder is derived from `power_save_mode` (`== POWER_SAVE_LOW_POWER`)
@@ -211,6 +217,38 @@ ScanAddResult add_scan_responder(ScanResponder *responders, uint8_t &count, uint
 RollCallAttemptResult run_roll_call_sweep(ExchangeEngine &engine, const uint8_t *node_id, const uint8_t *key,
                                           uint8_t key_slot, const TuningConfig &tuning, ScanState &state,
                                           uint8_t &attempt, uint8_t total_attempts);
+
+/// @brief Build and transmit one roll-call attempt without blocking to listen for replies.
+/// @param engine      Exchange engine that transmits the request.
+/// @param node_id     The hub's node ID.
+/// @param key         AES_KEY_SIZE-byte key the request is built with.
+/// @param pass        Roll-call pass selecting CTRL1 and listen policy.
+/// @param tx_freq_hz  Channel to transmit on.
+/// @param ctrl1_out   Out: CTRL1 read back from the built frame, for the attempt summary log line.
+/// @param tx_done_ms  Out: timestamp when transmit completed (only valid when `tx_ok_out` is true).
+/// @param tx_ok_out   Out: true when the radio accepted the transmit.
+/// @return BUILD_FAILED if create_discovery_request() failed; OK otherwise (even when `tx_ok_out` is false).
+RollCallAttemptResult start_roll_call_attempt(ExchangeEngine &engine, const uint8_t *node_id, const uint8_t *key,
+                                              const RollCallPass &pass, uint32_t tx_freq_hz, uint8_t &ctrl1_out,
+                                              uint32_t &tx_done_ms, bool &tx_ok_out);
+
+/// @brief Listen for roll-call replies for one bounded slice and record each into `state`.
+/// @param engine      Exchange engine that listens.
+/// @param pass        Roll-call pass selecting the listen policy and log label.
+/// @param attempt     Global 1-based attempt number for reply logs.
+/// @param tx_freq_hz  Channel the request was transmitted on.
+/// @param key_slot    Key slot recorded on newly added responders.
+/// @param tx_done_ms  Timestamp returned by start_roll_call_attempt().
+/// @param slice_ms    Listen duration for this slice, in milliseconds.
+/// @param state       Accumulated scan state.
+/// @return Number of matching replies heard during this slice (duplicates included).
+uint8_t collect_roll_call_slice(ExchangeEngine &engine, const RollCallPass &pass, uint8_t attempt, uint32_t tx_freq_hz,
+                                uint8_t key_slot, uint32_t tx_done_ms, uint32_t slice_ms, ScanState &state);
+
+/// @brief Log the diagnostic DEBUG summary line for one completed roll-call attempt.
+void log_roll_call_attempt_summary(const ExchangeEngine &engine, const RollCallPass &pass, uint8_t attempt,
+                                   uint8_t total_attempts, uint8_t ctrl1, uint32_t tx_freq_hz, uint16_t window_ms,
+                                   uint8_t heard, uint8_t new_count);
 
 /// @brief The keys a responder line needs: the one a responder answered under, and the hub's.
 struct RollCallReplyKeys {
