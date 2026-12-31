@@ -412,7 +412,9 @@ void IRAM_ATTR RadioSX1262::gpio_intr(RadioSX1262 *arg) { arg->mark_dio_fired_fr
 bool RadioSX1262::init() {
   // --- Pin setup ---
   this->rst_pin_->setup();
-  this->dio1_pin_->setup();
+  // Calling setup() on an already-attached ESP-IDF GPIO resets intr_type to DISABLED, silently breaking DIO1 IRQs.
+  if (!this->dio1_interrupt_attached_)
+    this->dio1_pin_->setup();
   this->busy_pin_->setup();
 
   // Front-end module pins (e.g., Heltec V4). Order matters for every FEM
