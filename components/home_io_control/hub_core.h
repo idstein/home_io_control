@@ -875,6 +875,9 @@ class IOHomeControlComponent : public Component,
   /// passes, three channels each; fewer if `scan_power_classes` narrows the sweep) and will log the
   /// "operation took a long time" warning, same as the action — see docs/pairing.md.
   void trigger_scan_paired_devices() override;
+  /// Hardware-reset and re-initialize the radio chip in place, re-applying live tuning.
+  /// Refused while radio work is running.
+  void reset_radio();
   /// Start a management action by name (HubControlPort): ManagementActions::run().
   void run_management_action(const std::string &name, const std::vector<std::string> &args) override;
   /// Attach a listener to the hub's event exit (HubControlPort).

@@ -437,6 +437,31 @@ bool IOHomeControlComponent::radio_work_running() const {
   return this->busy_ || this->management_actions_.operation_owns_radio();
 }
 
+void IOHomeControlComponent::reset_radio() {
+  if (!this->initialized_ || this->radio_ == nullptr) {
+    ESP_LOGW(TAG, "Radio reset ignored: hub is not initialized");
+    return;
+  }
+  if (this->radio_work_running()) {
+    ESP_LOGW(TAG, "Radio reset ignored: radio work is running");
+    return;
+  }
+  ESP_LOGI(TAG, "Resetting radio hardware...");
+  const bool ok = this->with_busy_([&] {
+    if (!this->radio_->init())
+      return false;
+    this->exchange_engine_.reset_hop_timestamp();
+    this->apply_tuning_to_radio_();
+    return true;
+  });
+  this->radio_state_dirty_ = true;
+  if (ok) {
+    ESP_LOGI(TAG, "Radio hardware reset complete");
+  } else {
+    ESP_LOGE(TAG, "Radio hardware reset failed");
+  }
+}
+
 #ifdef IOHOME_COPROCESSOR_FIRMWARE_UPDATE
 void IOHomeControlComponent::trigger_coprocessor_firmware_update() {
   if (this->radio_work_running()) {
